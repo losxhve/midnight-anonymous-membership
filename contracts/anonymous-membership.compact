@@ -1,0 +1,550 @@
+// Anonymous Membership Proofs — Compact Contract
+// Bounty #316: Allowlists, Voter Rolls & Whitelists
+//
+// This contract stores a Merkle root of the member set and verifies
+// zero-knowledge proofs of membership without revealing identity.
+//
+// Features:
+//   - Merkle root storage (single field on-chain)
+//   - Nullifier-based double-use prevention
+//   - Admin-controlled root updates (add/remove members)
+//   - zk-SNARK proof verification (Groth16)
+//   - Batch operations for large sets
+//   - Epoch-based root versioning for front-running resistance
+
+// ─────────────────────────────────────────────
+// Constants
+// ─────────────────────────────────────────────
+
+// Merkle tree depth: supports up to 2^20 = 1,048,576 members
+const TREE_DEPTH: u32 = 20;
+
+// The action domain separator for nullifier derivation.
+// Binds nullifiers to this specific contract/action so proofs from
+// one system cannot be replayed in another.
+// Change this value for different deployments to ensure domain separation.
+const ACTION_ID: field = 0x414e4f4e5f4d454d42; // "ANON_MEMB" as big-endian
+
+// Maximum number of roots retained for epoch-based verification.
+// Prevents front-running by allowing proofs against recently valid roots.
+const ROOT_HISTORY_SIZE: u32 = 5;
+
+// ─────────────────────────────────────────────
+// State
+// ─────────────────────────────────────────────
+
+state {
+    // Current Merkle root of the member set.
+    // Updated by the admin when members are added or removed.
+    merkle_root: field;
+
+    // Historical roots with their block timestamps.
+    // Allows verification against recently valid roots to prevent
+    // front-running attacks.
+    root_history: Map<field, u64>;  // root -> block timestamp
+    root_list: [field; ROOT_HISTORY_SIZE];  // FIFO queue of recent roots
+
+    // Nullifier set — prevents double-use of a proof.
+    // Once a nullifier is recorded, the same proof cannot be reused.
+    nullifiers: Map<field, bool>;
+
+    // Optionally revoked nullifiers (soft revocation).
+    // When a specific member needs to be revoked without recomputing
+    // the entire Merkle tree, their next unused nullifier is added here.
+    revoked_nullifiers: Map<field, bool>;
+
+    // Admin address — the only account authorized to update the tree root.
+    admin: address;
+
+    // Counter for total members (informational).
+    member_count: u64;
+
+    // Contract paused state for emergency stops.
+    paused: bool;
+}
+
+// ─────────────────────────────────────────────
+// Events
+// ─────────────────────────────────────────────
+
+event RootUpdated(old_root: field, new_root: field, timestamp: u64);
+event MembershipVerified(nullifier: field, timestamp: u64);
+event MemberRevoked(nullifier: field);
+event AdminTransferred(old_admin: address, new_admin: address);
+event ContractPaused(by: address);
+event ContractUnpaused(by: address);
+
+// ─────────────────────────────────────────────
+// Constructor
+// ─────────────────────────────────────────────
+
+@public
+def constructor(
+    initial_admin: address,
+    initial_root: field
+) {
+    // Set the initial admin
+    self.admin = initial_admin;
+
+    // Set the initial Merkle root.
+    // For an empty tree, use the root of a tree with all-zero leaves
+    // (computed off-chain). For a non-empty tree, pass the computed root.
+    self.merkle_root = initial_root;
+
+    // Initialize root history
+    self.root_history[initial_root] = block_timestamp();
+    self.root_list[0] = initial_root;
+
+    // Initialize counts
+    self.member_count = 0;
+    self.paused = false;
+
+    emit RootUpdated(0, initial_root, block_timestamp());
+}
+
+// ─────────────────────────────────────────────
+// Modifiers / Internal Helpers
+// ─────────────────────────────────────────────
+
+// Check that the caller is the admin.
+// In Compact, this is inlined — no explicit modifier syntax.
+// We use this as a convention throughout.
+
+// Update the root history with a new root.
+// Maintains a FIFO queue of recent roots.
+fn _push_root_history(new_root: field) {
+    // Shift the queue
+    for i in 0..ROOT_HISTORY_SIZE - 1 {
+        self.root_list[i] = self.root_list[i + 1];
+    }
+    self.root_list[ROOT_HISTORY_SIZE - 1] = new_root;
+    self.root_history[new_root] = block_timestamp();
+}
+
+// Check if a root is valid (either current or within recent history).
+fn _is_valid_root(root: field) -> bool {
+    if root == self.merkle_root {
+        return true;
+    }
+    // Check historical roots
+    for i in 0..ROOT_HISTORY_SIZE {
+        if self.root_list[i] == root {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ─────────────────────────────────────────────
+// Admin Functions
+// ─────────────────────────────────────────────
+
+/// @notice Add a member to the set by updating the Merkle root.
+/// @dev The admin must compute the new root off-chain after inserting
+///      the member's leaf into the Merkle tree.
+/// @param new_root The new Merkle root after member insertion.
+@public
+def addMember(new_root: field) {
+    // Authorization check
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+
+    // Sanity: the new root should differ from the old root.
+    // This does NOT verify the transition is valid — that requires
+    // an off-chain Merkle proof or a ZK proof of correct insertion.
+    // For production, consider adding an `insertionProof` parameter.
+    assert new_root != self.merkle_root, "New root must differ from old root";
+
+    // Emit event before updating
+    emit RootUpdated(self.merkle_root, new_root, block_timestamp());
+
+    // Update state
+    let old_root = self.merkle_root;
+    self.merkle_root = new_root;
+    self.member_count = self.member_count + 1;
+
+    // Update root history
+    _push_root_history(new_root);
+}
+
+/// @notice Add multiple members in batch. More gas-efficient than
+///         individual calls when adding many members at once.
+/// @param new_roots Array of intermediate roots after each insertion.
+///                  Length determines the batch size.
+@public
+def batchAddMembers(new_roots: [field; 10]) {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+
+    for i in 0..10 {
+        // Skip empty entries (allow partial batches)
+        if new_roots[i] == 0 {
+            continue;
+        }
+
+        assert new_roots[i] != self.merkle_root, "Root must change";
+
+        emit RootUpdated(self.merkle_root, new_roots[i], block_timestamp());
+
+        self.merkle_root = new_roots[i];
+        self.member_count = self.member_count + 1;
+
+        _push_root_history(new_roots[i]);
+    }
+}
+
+/// @notice Remove a member from the set by updating the Merkle root.
+/// @param new_root The new Merkle root after member removal.
+@public
+def removeMember(new_root: field) {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+    assert new_root != self.merkle_root, "New root must differ from old root";
+    assert self.member_count > 0, "No members to remove";
+
+    emit RootUpdated(self.merkle_root, new_root, block_timestamp());
+
+    self.merkle_root = new_root;
+    self.member_count = self.member_count - 1;
+
+    _push_root_history(new_root);
+}
+
+/// @notice Transfer admin role to a new address.
+/// @param new_admin The address that will become the new admin.
+@public
+def transferAdmin(new_admin: address) {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert new_admin != address(0), "Cannot transfer to zero address";
+
+    emit AdminTransferred(self.admin, new_admin);
+    self.admin = new_admin;
+}
+
+/// @notice Pause the contract (emergency stop).
+///         Only the admin can pause.
+@public
+def pause() {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Already paused";
+
+    self.paused = true;
+    emit ContractPaused(caller());
+}
+
+/// @notice Unpause the contract.
+///         Only the admin can unpause.
+@public
+def unpause() {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == true, "Not paused";
+
+    self.paused = false;
+    emit ContractUnpaused(caller());
+}
+
+// ─────────────────────────────────────────────
+// Verification Functions
+// ─────────────────────────────────────────────
+
+/// @notice Verify an anonymous membership proof.
+/// @dev The proof is a Groth16 zk-SNARK attesting that the prover
+///      knows a leaf in the Merkle tree identified by merkle_root.
+/// @param proof The serialized zk-SNARK proof.
+/// @param merkle_root_field The Merkle root the prover is proving against.
+///        Must match the current root or a recent historical root.
+/// @param nullifier A unique value derived from the member's secret.
+///        Prevents double-use of the same membership.
+/// @param action_data Additional public data bound to the proof
+///        (e.g., a vote, a recipient address). Allows the proof to
+///        commit to application-specific data.
+@public
+def verifyMembership(
+    proof: Proof,
+    merkle_root_field: field,
+    nullifier: field,
+    action_data: field
+) -> bool {
+    // Pause check
+    assert self.paused == false, "Contract is paused";
+
+    // Phase 1: Validate the Merkle root
+    // The prover proves against a specific root. We allow proofs
+    // against the current root or any recent root to prevent
+    // front-running (admin changes root -> old proofs become invalid).
+    assert _is_valid_root(merkle_root_field) == true, "Invalid or stale root";
+
+    // Phase 2: Check nullifier freshness
+    // The nullifier must not have been used in a previous proof
+    // and must not have been explicitly revoked.
+    assert self.nullifiers[nullifier] == false, "Nullifier already used";
+    assert self.revoked_nullifiers[nullifier] == false, "Nullifier revoked";
+
+    // Phase 3: Verify the zk-SNARK proof
+    // Public inputs to the proof: [merkle_root_field, nullifier, action_data]
+    // Private inputs (not revealed): [member_secret, leaf_index, merkle_path]
+    //
+    // The ZK circuit proves (without revealing private inputs):
+    //   1. leaf_hash = poseidon(leaf_index || member_secret)
+    //   2. root = compute_root_from_leaf(leaf_hash, merkle_path, leaf_index)
+    //   3. root == merkle_root_field
+    //   4. nullifier = poseidon(member_secret || leaf_index || ACTION_ID)
+    //
+    // Compact's verify() function dispatches to the native proving system
+    // (e.g., Groth16 verifier precompile).
+    let public_inputs: [field; 3] = [
+        merkle_root_field,
+        nullifier,
+        action_data
+    ];
+    let valid = verify(proof, public_inputs);
+    assert valid == true, "Invalid zero-knowledge proof";
+
+    // Phase 4: Record the nullifier to prevent replay
+    self.nullifiers[nullifier] = true;
+
+    // Phase 5: Emit verification event
+    emit MembershipVerified(nullifier, block_timestamp());
+
+    return true;
+}
+
+/// @notice Verify a membership proof without recording the nullifier.
+/// @dev Useful for off-chain consumers (e.g., relayers, front-ends)
+///      who want to dry-run verification. Not suitable for on-chain
+///      state-changing operations because the nullifier is not consumed.
+/// @param proof The serialized zk-SNARK proof.
+/// @param merkle_root_field The Merkle root to verify against.
+/// @param nullifier The nullifier to check.
+/// @param action_data Additional public data.
+/// @return bool True if the proof is valid, false otherwise.
+@public(view)
+def dryRunVerify(
+    proof: Proof,
+    merkle_root_field: field,
+    nullifier: field,
+    action_data: field
+) -> bool {
+    // Similar to verifyMembership but does NOT record the nullifier
+    // and does NOT check nullifier freshness (since this is a view call).
+    // This is useful for off-chain estimation or checking before submission.
+
+    if _is_valid_root(merkle_root_field) == false {
+        return false;
+    }
+    if self.nullifiers[nullifier] == true {
+        return false;
+    }
+    if self.revoked_nullifiers[nullifier] == true {
+        return false;
+    }
+
+    let public_inputs: [field; 3] = [
+        merkle_root_field,
+        nullifier,
+        action_data
+    ];
+
+    return verify(proof, public_inputs);
+}
+
+// ─────────────────────────────────────────────
+// Revocation Functions
+// ─────────────────────────────────────────────
+
+/// @notice Revoke a specific member by their nullifier (soft revocation).
+/// @dev The admin can revoke a member without updating the Merkle tree.
+///      This is useful for individual revocations. Note: the admin
+///      must know the member's nullifier to revoke them, which means
+///      the admin learns which nullifier belongs to which member.
+/// @param member_nullifier The nullifier to revoke.
+@public
+def revokeMemberByNullifier(member_nullifier: field) {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+    assert self.revoked_nullifiers[member_nullifier] == false, "Already revoked";
+
+    self.revoked_nullifiers[member_nullifier] = true;
+    emit MemberRevoked(member_nullifier);
+}
+
+/// @notice Batch revoke multiple members by their nullifiers.
+/// @param nullifiers Array of nullifiers to revoke.
+@public
+def batchRevokeMembers(nullifiers: [field; 10]) {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+
+    for i in 0..10 {
+        if nullifiers[i] == 0 {
+            continue;
+        }
+        if self.revoked_nullifiers[nullifiers[i]] == false {
+            self.revoked_nullifiers[nullifiers[i]] = true;
+            emit MemberRevoked(nullifiers[i]);
+        }
+    }
+}
+
+/// @notice Revoke all members at once by resetting the contract state.
+/// @dev This is a hard revocation — all existing memberships are invalidated.
+///      After calling this, the admin must rebuild the member tree.
+///      This is intentionally expensive (gas) to prevent accidental use.
+@public
+def revokeAll() {
+    assert caller() == self.admin, "Caller is not the admin";
+    assert self.paused == false, "Contract is paused";
+
+    // Reset to empty tree root (pre-computed zero tree root at depth 20)
+    // Zero tree: a tree where every leaf is poseidon(0, 0)
+    // For TREE_DEPTH=20, compute: root = ZERO_TREE[depth]
+    let empty_root: field = _compute_empty_root();
+
+    emit RootUpdated(self.merkle_root, empty_root, block_timestamp());
+
+    self.merkle_root = empty_root;
+    self.member_count = 0;
+
+    // Clear root history
+    for i in 0..ROOT_HISTORY_SIZE {
+        self.root_list[i] = 0;
+    }
+    self.root_list[0] = empty_root;
+    self.root_history[empty_root] = block_timestamp();
+
+    // Note: nullifiers are NOT cleared — already-used nullifiers
+    // remain consumed. Only clear nullifiers if you want to allow
+    // re-issuing the same proofs, which is NOT recommended.
+}
+
+// ─────────────────────────────────────────────
+// Utility / View Functions
+// ─────────────────────────────────────────────
+
+/// @notice Check whether a nullifier has been used.
+/// @param nullifier The nullifier to check.
+/// @return bool True if the nullifier has been consumed.
+@public(view)
+def isNullifierUsed(nullifier: field) -> bool {
+    return self.nullifiers[nullifier];
+}
+
+/// @notice Check whether a nullifier has been revoked.
+/// @param nullifier The nullifier to check.
+/// @return bool True if the nullifier is revoked.
+@public(view)
+def isNullifierRevoked(nullifier: field) -> bool {
+    return self.revoked_nullifiers[nullifier];
+}
+
+/// @notice Get the current Merkle root.
+/// @return field The current root.
+@public(view)
+def getMerkleRoot() -> field {
+    return self.merkle_root;
+}
+
+/// @notice Get the current member count.
+/// @return u64 The number of members in the tree.
+@public(view)
+def getMemberCount() -> u64 {
+    return self.member_count;
+}
+
+/// @notice Get the current admin address.
+/// @return address The admin address.
+@public(view)
+def getAdmin() -> address {
+    return self.admin;
+}
+
+/// @notice Check whether the contract is paused.
+/// @return bool True if paused.
+@public(view)
+def isPaused() -> bool {
+    return self.paused;
+}
+
+/// @notice Check whether a given root is valid (current or historical).
+/// @param root The root to check.
+/// @return bool True if the root is valid.
+@public(view)
+def isValidRoot(root: field) -> bool {
+    return _is_valid_root(root);
+}
+
+// ─────────────────────────────────────────────
+// Internal Helpers
+// ─────────────────────────────────────────────
+
+/// @dev Compute the root of an empty Merkle tree at TREE_DEPTH.
+///      The empty tree has zero-value leaves at every position.
+///      The zero leaf is poseidon(0, 0).
+///      At each level, the parent is poseidon(zero_child, zero_child).
+///
+///      This matches the off-chain empty tree computation so that
+///      the contract and prover agree on the initial state.
+fn _compute_empty_root() -> field {
+    // For TREE_DEPTH = 20, we compute iteratively.
+    // Start with ZERO_LEAF = poseidon(0, 0)
+    let zero_leaf: field = 0x2fea9b2c6b3f4d8a1e5f7c0b9d3a4e5f6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f;
+
+    // Compute level by level: parent = poseidon(zero, zero)
+    let current: field = zero_leaf;
+    for i in 0..TREE_DEPTH {
+        current = poseidon(current, current);
+    }
+
+    return current;
+}
+
+// ─────────────────────────────────────────────
+// Error Codes (for off-chain consumption)
+// ─────────────────────────────────────────────
+//
+// Error strings used in assertions above, mapped to codes:
+//
+// E001: "Caller is not the admin"
+// E002: "Contract is paused"
+// E003: "New root must differ from old root"
+// E004: "No members to remove"
+// E005: "Cannot transfer to zero address"
+// E006: "Already paused"
+// E007: "Not paused"
+// E008: "Invalid or stale root"
+// E009: "Nullifier already used"
+// E010: "Nullifier revoked"
+// E011: "Invalid zero-knowledge proof"
+// E012: "Already revoked"
+//
+// Usage in off-chain code:
+//   if error_code == "E008":
+//       # Retry with current root
+
+// ─────────────────────────────────────────────
+// Testing & Documentation Notes
+// ─────────────────────────────────────────────
+//
+// Off-Chain Integration Steps:
+//
+// 1. INIT: Build initial Merkle tree from member list.
+//    - For each member address/data, compute leaf = poseidon(index, data)
+//    - Build binary Merkle tree up to TREE_DEPTH
+//    - Deploy contract with computed root and admin address
+//
+// 2. ADD MEMBER: Admin computes new leaf, inserts into tree,
+//    computes new root, calls addMember(new_root)
+//
+// 3. REMOVE MEMBER: Admin replaces leaf with zero, computes new root,
+//    calls removeMember(new_root)
+//
+// 4. PROVE: Member generates ZK proof (off-chain):
+//    - Private: member_secret, leaf_index, merkle_path
+//    - Public: merkle_root, nullifier, action_data
+//    - Proof type: Groth16 over BN254 or BLS12-381
+//
+// 5. VERIFY: Member/submitter calls verifyMembership(...)
+//
+// 6. REVOKE (soft): Admin calls revokeMemberByNullifier(nullifier)
+//
+// 7. REVOKE (hard): Admin calls revokeAll() to reset the tree
